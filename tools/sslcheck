@@ -1,24 +1,73 @@
 #!/data/data/com.termux/files/usr/bin/bash
+# EvilStorm SSL Analyzer — hardened demo revision
+# Requires: openssl, awk, grep, mktemp, head, date, figlet, lolcat (optional UI tools)
 
-clear
-figlet SSL ANALYZER | lolcat
+set -u
+
+if ! command -v openssl >/dev/null 2>&1; then
+    echo "[ERROR] openssl is required but was not found"
+    exit 1
+fi
+
+if ! command -v awk >/dev/null 2>&1 || ! command -v mktemp >/dev/null 2>&1; then
+    echo "[ERROR] Required system utility (awk or mktemp) is missing"
+    exit 1
+fi
+
+if command -v figlet >/dev/null 2>&1 && command -v lolcat >/dev/null 2>&1; then
+    clear
+    figlet "SSL ANALYZER" | lolcat
+else
+    echo "EVILSTORM SSL ANALYZER"
+fi
 
 echo "EVILSTORM SECURITY MODULE"
 echo "================================"
 
-read -rp "Enter domain: " host
+read -r -p "Enter domain: " host
 
-if [[ ! "$host" =~ ^[A-Za-z0-9.-]+$ ]] ||
-   [[ "$host" == .* ]] ||
-   [[ "$host" == *..* ]]; then
-    echo "[ERROR] Invalid domain"
-    exit 1
+# Accept DNS hostnames only. Reject IP literals, URL syntax, ports and shell metacharacters.
+if [[ -z "$host" || ${#host} -gt 253 || "$host" == .* || "$host" == *. || "$host" == *..* ||
+      ! "$host" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "[ERROR] Invalid DNS hostname"
+    exit 2
 fi
 
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+IFS='.' read -r -a labels <<< "$host"
+if (( ${#labels[@]} < 2 )); then
+    echo "[ERROR] Enter a fully qualified DNS hostname (for example: example.com)"
+    exit 2
+fi
+
+for label in "${labels[@]}"; do
+    if (( ${#label} < 1 || ${#label} > 63 )) ||
+       [[ ! "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]; then
+        echo "[ERROR] Invalid DNS label: $label"
+        exit 2
+    fi
+done
+
+# Termux CA bundle. Do not silently continue without a trust store.
+if [[ -z "${PREFIX:-}" ]]; then
+    echo "[ERROR] PREFIX is not set; run this script inside Termux"
+    exit 2
+fi
 
 CAFILE="$PREFIX/etc/tls/cert.pem"
+if [[ ! -r "$CAFILE" ]]; then
+    echo "[ERROR] CA bundle is missing or unreadable: $CAFILE"
+    echo "[HINT] Update/install the Termux ca-certificates package"
+    exit 2
+fi
+
+TMP=$(mktemp -d) || {
+    echo "[ERROR] Cannot create temporary directory"
+    exit 1
+}
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+
+SESSION="$TMP/session.txt"
+CERT="$TMP/leaf-cert.pem"
 
 echo ""
 echo "[TARGET] $host"
@@ -26,56 +75,74 @@ echo "[PORT] 443"
 echo "[SCAN] TLS analysis started..."
 echo ""
 
+# Preserve the actual s_client exit status. Output is retained for diagnostics.
 openssl s_client \
--connect "$host:443" \
--servername "$host" \
--verify_hostname "$host" \
--verify_return_error \
--verify 10 \
--CAfile "$CAFILE" \
--showcerts \
-</dev/null > "$TMP/session" 2>&1
+    -connect "${host}:443" \
+    -servername "$host" \
+    -verify_hostname "$host" \
+    -verify_return_error \
+    -verify 10 \
+    -CAfile "$CAFILE" \
+    -showcerts \
+    </dev/null >"$SESSION" 2>&1
+TLS_RC=$?
 
+# Extract the first (leaf) certificate from the peer's certificate list.
 awk '
-/-----BEGIN CERTIFICATE-----/ {capture=1}
-capture {print}
-/-----END CERTIFICATE-----/ {exit}
-' "$TMP/session" > "$TMP/cert.pem"
+/-----BEGIN CERTIFICATE-----/ { capture=1 }
+capture { print }
+/-----END CERTIFICATE-----/ { exit }
+' "$SESSION" > "$CERT"
 
-if ! openssl x509 -in "$TMP/cert.pem" -noout >/dev/null 2>&1; then
-    echo "[ERROR] Certificate extraction failed"
-    grep -Ei 'Verification:|Verify return code:|verify error|error [0-9]+' "$TMP/session"
+if ! openssl x509 -in "$CERT" -noout >/dev/null 2>&1; then
+    echo "[FAIL] No valid server certificate was received"
+    grep -Ei 'error|verify|connection|handshake' "$SESSION" | tail -n 12 || true
     exit 1
 fi
 
 echo "[CERTIFICATE INFORMATION]"
-
-openssl x509 -in "$TMP/cert.pem" -noout \
--subject -issuer -dates -fingerprint -sha256
+openssl x509 -in "$CERT" -noout \
+    -subject -issuer -dates -fingerprint -sha256
+CERT_INFO_RC=$?
 
 echo ""
 echo "[TLS CONNECTION]"
-
-grep -Ei 'Protocol version:|Ciphersuite:|CONNECTION ESTABLISHED' \
-"$TMP/session" || true
+grep -Ei 'Protocol version:|Ciphersuite:|New, TLS|Reused, TLS|CONNECTION ESTABLISHED' \
+    "$SESSION" || true
 
 echo ""
 echo "[CERTIFICATE VERIFICATION]"
 
-if grep -Eq 'Verify return code: 0 \(ok\)|Verification: OK' "$TMP/session"; then
-    echo "[PASS] CERTIFICATE CHAIN VERIFIED"
+# OpenSSL output differs by version. Require an explicit success marker AND
+# a successful s_client exit status; absence of a marker is not a pass.
+if grep -Eq 'Verify return code: 0 \(ok\)|Verification: OK' "$SESSION"; then
+    VERIFY_MARKER=0
 else
-    echo "[REVIEW] Verification status unavailable or failed"
-    grep -Ei 'Verify return code:|Verification:|verify error' "$TMP/session" || true
+    VERIFY_MARKER=1
+fi
+
+if (( TLS_RC == 0 && VERIFY_MARKER == 0 && CERT_INFO_RC == 0 )); then
+    echo "[PASS] TLS connection and certificate verification succeeded"
+    FINAL_RC=0
+else
+    echo "[FAIL] TLS connection or certificate verification did not succeed"
+    echo "[DETAIL] openssl s_client exit code: $TLS_RC"
+    grep -Ei 'Verify return code:|Verification:|verify error|error [0-9]+|handshake failure' \
+        "$SESSION" | tail -n 12 || true
+    FINAL_RC=1
 fi
 
 echo ""
 echo "[SUBJECT ALTERNATIVE NAMES]"
-
-openssl x509 -in "$TMP/cert.pem" -noout \
--ext subjectAltName 2>/dev/null | head -c 500
-
+openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null | head -c 500 || true
 echo ""
+
 echo ""
 echo "================================"
-echo "EVILSTORM SECURITY"
+if (( FINAL_RC == 0 )); then
+    echo "EVILSTORM SECURITY — PASS"
+else
+    echo "EVILSTORM SECURITY — FAIL"
+fi
+
+exit "$FINAL_RC"
