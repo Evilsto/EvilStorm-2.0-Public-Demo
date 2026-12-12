@@ -1,0 +1,77 @@
+#!/data/data/com.termux/files/usr/bin/bash
+
+clear
+figlet IP INTEL v2 | lolcat
+
+echo "EVILSTORM IP INTELLIGENCE"
+echo "================================"
+
+read -rp "Enter IP (empty = your IP): " target
+
+if [[ -z "$target" ]]; then
+    target=$(curl -4 -fsS --max-time 10 https://api.ipify.org) ||
+    target=$(curl -6 -fsS --max-time 10 https://api64.ipify.org)
+fi
+
+if [[ -z "$target" ]]; then
+    echo "[ERROR] Cannot detect public IP"
+    exit 1
+fi
+
+if ! python -c 'import ipaddress,sys; ip=ipaddress.ip_address(sys.argv[1]); sys.exit(0 if ip.is_global else 1)' "$target" 2>/dev/null; then
+    echo "[ERROR] Invalid or non-global IP address"
+    exit 1
+fi
+
+if python -c 'import ipaddress,sys; print("IPv"+str(ipaddress.ip_address(sys.argv[1]).version))' "$target" >/dev/null; then
+    TYPE=$(python -c 'import ipaddress,sys; print("IPv"+str(ipaddress.ip_address(sys.argv[1]).version))' "$target")
+fi
+
+SAFE="${target//:/_}"
+RAW="$HOME/ipintel_${SAFE}.json"
+REPORT="$HOME/ipintel_${SAFE}_v2.txt"
+
+echo ""
+echo "[TARGET] $target"
+echo "[TYPE] $TYPE"
+echo "[SCAN] IP Intelligence started..."
+echo ""
+
+if ! curl -fsS --max-time 20 "https://ipwho.is/$target" -o "$RAW"; then
+    echo "[ERROR] API connection failed"
+    exit 1
+fi
+
+if [[ "$(jq -r '.success // false' "$RAW")" != "true" ]]; then
+    echo "[ERROR] API lookup unsuccessful"
+    jq -r '.message // "Unknown error"' "$RAW"
+    exit 1
+fi
+
+{
+echo "EVILSTORM IP INTELLIGENCE v2.0"
+echo "Date: $(date -u)"
+echo "================================"
+echo "IP: $(jq -r '.ip // "N/A"' "$RAW")"
+echo "Type: $(jq -r '.type // "N/A"' "$RAW")"
+echo "Country: $(jq -r '.country // "N/A"' "$RAW")"
+echo "Region: $(jq -r '.region // "N/A"' "$RAW")"
+echo "City: $(jq -r '.city // "N/A"' "$RAW")"
+echo "ISP: $(jq -r '.connection.isp // "N/A"' "$RAW")"
+echo "Organization: $(jq -r '.connection.org // "N/A"' "$RAW")"
+echo "ASN: $(jq -r '.connection.asn // "N/A"' "$RAW")"
+echo "Timezone: $(jq -r '.timezone.id // "N/A"' "$RAW")"
+
+echo ""
+echo "REVERSE DNS:"
+dig +short -x "$target"
+
+echo ""
+echo "================================"
+echo "JSON SOURCE: $RAW"
+echo "REPORT: $REPORT"
+
+} | tee "$REPORT"
+
+echo ""
+echo "[SUCCESS] Analysis completed"
